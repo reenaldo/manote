@@ -86,51 +86,84 @@ function parseGrades(text, fieldsByMatiere) {
   return results
 }
 
-// ─── Bulk QCM helpers ─────────────────────────────────────────────────────────
+// ─── Bulk (class-wide sheet) helpers ──────────────────────────────────────────
 
-function isBulkQcm(text) {
-  const studentCount = (text.match(/\b2\d{7}\b/g) || []).length
-  const hasQcm = /\bQCM\s+\d+\b/i.test(text)
-  return studentCount >= 5 && hasQcm
+const STUDENT_NR_RE = /^2\d{7}$/
+
+function normalize(s) {
+  return s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
 }
 
-function parseBulkQcm(text) {
+// A single-student relevé has one student number; a class sheet lists many
+function isBulkSheet(text) {
+  return new Set(text.match(/\b2\d{7}\b/g) || []).size >= 5
+}
+
+// Header column → matiere_fields.field_name ("ÉPREUVE ÉCRITE 1" → ecrit1, "QCM 3" → qcm3)
+const COLUMN_FIELDS = [
+  ['qcm',              'qcm'],
+  ['epreuve ecrite',   'ecrit'],
+  ['epreuve pratique', 'pratique'],
+  ['epreuve orale',    'oral'],
+  ['tp note',          'tp'],
+  ['projet',           'projet'],
+]
+
+function parseHeaderFields(header) {
+  const h = normalize(header)
+  const re = new RegExp(`\\b(${COLUMN_FIELDS.map(([k]) => k).join('|')})(?:\\s+(\\d+)\\b)?`, 'g')
+  const fields = []
+  let m
+  while ((m = re.exec(h)) !== null) {
+    const base = COLUMN_FIELDS.find(([k]) => k === m[1])[1]
+    const name = base + (m[2] ?? '')
+    if (!fields.includes(name)) fields.push(name) // title + column header repeat it
+  }
+  return fields
+}
+
+// Matière named in the sheet title, by code (MI1HGMBA) or by name (COMPILATION)
+async function detectMatiere(header) {
+  const { data } = await supabase.from('matieres').select('code, name')
+  const h = normalize(header)
+  const byCode = (data || []).find(m => header.includes(m.code))
+  if (byCode) return byCode
+  const byName = (data || [])
+    .filter(m => new RegExp(`\\b${normalize(m.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(h))
+    .sort((a, b) => b.name.length - a.name.length)
+  return byName[0] ?? null
+}
+
+function parseBulkSheet(text) {
   // Format (row-by-row from pdfjs):
-  // [dates...] QCM 1 QCM 2 ... QCM N  studentNr grade1 grade2 ... gradeN  studentNr ...
+  // [title] N° étudiant COL 1 COL 2 ... COL N  studentNr grade1 ... gradeN  studentNr ...
   const tokens = text.split(/\s+/).filter(t => t)
   let i = 0
-
-  // Scan header section: collect "QCM N" field names until the first student number
-  const qcmFields = []
-  while (i < tokens.length && !/^2\d{7}$/.test(tokens[i])) {
-    if (/^qcm$/i.test(tokens[i]) && i + 1 < tokens.length && /^\d+$/.test(tokens[i + 1])) {
-      qcmFields.push(`qcm${tokens[i + 1]}`)
-      i += 2
-    } else {
-      i++
-    }
-  }
+  while (i < tokens.length && !STUDENT_NR_RE.test(tokens[i])) i++
+  const header = tokens.slice(0, i).join(' ')
+  const qcmFields = parseHeaderFields(header)
 
   // Parse data rows: each row starts with a student number then N grade tokens
   const studentNumbers = []
   const studentGrades = {}
 
   while (i < tokens.length) {
-    if (!/^2\d{7}$/.test(tokens[i])) { i++; continue }
+    if (!STUDENT_NR_RE.test(tokens[i])) { i++; continue }
 
     const sn = tokens[i++]
+    if (studentGrades[sn]) continue // duplicate row
     studentNumbers.push(sn)
     studentGrades[sn] = []
 
     let col = 0
     while (col < qcmFields.length && i < tokens.length) {
       const t = tokens[i]
-      if (/^2\d{7}$/.test(t)) break // next student row starts
+      if (STUDENT_NR_RE.test(t)) break // next student row starts
       i++
-      if (t === 'ABS' || t === 'EXC') {
+      if (/^(ABS|ABJ|ABI|EXC|DEF)$/i.test(t)) {
         col++ // absent/excused: skip column, no grade saved
-      } else if (/^\d+(\.\d+)?$/.test(t)) {
-        const grade = parseFloat(t)
+      } else if (/^\d+([.,]\d+)?$/.test(t)) {
+        const grade = parseFloat(t.replace(',', '.'))
         if (grade >= 0 && grade <= 20) {
           studentGrades[sn].push({ field_name: qcmFields[col], grade })
         }
@@ -140,10 +173,10 @@ function parseBulkQcm(text) {
   }
 
   const qcmBlocks = qcmFields.map((fieldName, idx) => ({ qcmNum: idx + 1, fieldName }))
-  return { studentNumbers, qcmBlocks, studentGrades }
+  return { header, studentNumbers, qcmBlocks, studentGrades }
 }
 
-async function saveBulkGrades(matiereCode, studentGrades) {
+async function saveBulkGrades(matiereCode, studentGrades, fieldNames) {
   const studentNumbers = Object.keys(studentGrades)
 
   // Ensure students exist (don't overwrite existing names/program)
@@ -152,11 +185,13 @@ async function saveBulkGrades(matiereCode, studentGrades) {
     { onConflict: 'student_number', ignoreDuplicates: true }
   )
 
-  // Delete existing grades for this matière for these students
+  // Delete existing grades for the sheet's columns only, so importing
+  // "Écrit 1" doesn't wipe "Écrit 2" or "Projet" of the same matière
   await supabase.from('student_grades')
     .delete()
     .in('student_number', studentNumbers)
     .eq('matiere_code', matiereCode)
+    .in('field_name', fieldNames)
 
   // Insert new grades
   const rows = []
@@ -172,23 +207,57 @@ async function saveBulkGrades(matiereCode, studentGrades) {
   return rows.length
 }
 
-async function fetchFieldsByMatiere(program) {
+// Matières that appear in the blocs of more than one program (e.g. Compilation)
+async function fetchCommonMatiereCodes() {
   const { data: pb, error: e1 } = await supabase
     .from('program_blocs')
-    .select('bloc_code')
-    .eq('program', program)
+    .select('bloc_code, program')
   if (e1) throw e1
-
-  const blocCodes = (pb || []).map(r => r.bloc_code)
-  if (!blocCodes.length) return {}
 
   const { data: bm, error: e2 } = await supabase
     .from('bloc_matieres')
-    .select('matiere_code, sort_order')
-    .in('bloc_code', blocCodes)
+    .select('bloc_code, matiere_code')
   if (e2) throw e2
 
-  const matiereCodes = [...new Set((bm || []).map(r => r.matiere_code))]
+  const programsByBloc = {}
+  for (const r of (pb || [])) {
+    if (!programsByBloc[r.bloc_code]) programsByBloc[r.bloc_code] = new Set()
+    programsByBloc[r.bloc_code].add(r.program)
+  }
+
+  const programsByMatiere = {}
+  for (const r of (bm || [])) {
+    if (!programsByMatiere[r.matiere_code]) programsByMatiere[r.matiere_code] = new Set()
+    for (const p of (programsByBloc[r.bloc_code] || [])) programsByMatiere[r.matiere_code].add(p)
+  }
+
+  return Object.entries(programsByMatiere)
+    .filter(([, programs]) => programs.size > 1)
+    .map(([code]) => code)
+}
+
+async function fetchFieldsByMatiere(program) {
+  let matiereCodes
+  if (program === COMMON) {
+    matiereCodes = await fetchCommonMatiereCodes()
+  } else {
+    const { data: pb, error: e1 } = await supabase
+      .from('program_blocs')
+      .select('bloc_code')
+      .eq('program', program)
+    if (e1) throw e1
+
+    const blocCodes = (pb || []).map(r => r.bloc_code)
+    if (!blocCodes.length) return {}
+
+    const { data: bm, error: e2 } = await supabase
+      .from('bloc_matieres')
+      .select('matiere_code, sort_order')
+      .in('bloc_code', blocCodes)
+    if (e2) throw e2
+
+    matiereCodes = [...new Set((bm || []).map(r => r.matiere_code))]
+  }
   if (!matiereCodes.length) return {}
 
   const { data: fields, error: e3 } = await supabase
@@ -206,15 +275,26 @@ async function fetchFieldsByMatiere(program) {
   return map
 }
 
-async function saveGrades(student, program, grades) {
-  await supabase.from('students').upsert({
-    student_number: student.studentNumber,
-    first_name: student.firstName || null,
-    last_name:  student.lastName  || null,
-    program,
-  }, { onConflict: 'student_number' })
+// replaceAll: wipe every grade of the student first (manual entry shows them all).
+// Otherwise only the matières present in `grades` are replaced, so importing a
+// tronc commun PDF doesn't erase the program-specific grades (and vice versa).
+async function saveGrades(student, program, grades, { replaceAll = false } = {}) {
+  // Only send known values so an import never blanks an existing name/program
+  const row = { student_number: student.studentNumber }
+  if (student.firstName)              row.first_name = student.firstName
+  if (student.lastName)               row.last_name  = student.lastName
+  if (program && program !== COMMON)  row.program    = program
+  await supabase.from('students').upsert(row, { onConflict: 'student_number' })
 
-  await supabase.from('student_grades').delete().eq('student_number', student.studentNumber)
+  if (replaceAll) {
+    await supabase.from('student_grades').delete().eq('student_number', student.studentNumber)
+  } else {
+    const matiereCodes = [...new Set(grades.map(g => g.matiere_code))]
+    if (matiereCodes.length > 0)
+      await supabase.from('student_grades').delete()
+        .eq('student_number', student.studentNumber)
+        .in('matiere_code', matiereCodes)
+  }
 
   if (grades.length > 0) {
     const { error } = await supabase.from('student_grades').insert(
@@ -240,18 +320,24 @@ async function processAndUpload(file, overrides = {}, onStatus) {
   }
 
   // ── Bulk class-wide QCM sheet ───────────────────────────────────────────────
-  if (isBulkQcm(text)) {
-    const bulk = overrides.bulk || parseBulkQcm(text)
+  if (isBulkSheet(text)) {
+    const bulk = overrides.bulk || parseBulkSheet(text)
     const matiereCode = overrides.matiereCode
 
+    if (!bulk.qcmBlocks.length) {
+      onStatus({ status: 'error', error: 'Colonnes de notes introuvables dans l\'en-tête', bulk })
+      return
+    }
+
     if (!matiereCode) {
-      onStatus({ status: 'needs_input', missing: ['program', 'matiereCode'], text, bulk })
+      const suggestedMatiere = await detectMatiere(bulk.header).catch(() => null)
+      onStatus({ status: 'needs_input', missing: ['program', 'matiereCode'], text, bulk, suggestedMatiere })
       return
     }
 
     onStatus({ status: 'uploading', bulk, matiereCode })
     try {
-      const gradeCount = await saveBulkGrades(matiereCode, bulk.studentGrades)
+      const gradeCount = await saveBulkGrades(matiereCode, bulk.studentGrades, bulk.qcmBlocks.map(b => b.fieldName))
       onStatus({ status: 'done', bulk, matiereCode, gradeCount })
     } catch (err) {
       onStatus({ status: 'error', error: err.message })
@@ -266,7 +352,14 @@ async function processAndUpload(file, overrides = {}, onStatus) {
     lastName:      overrides.lastName      || parsed.lastName,
     firstName:     overrides.firstName     || parsed.firstName,
   }
-  const program = overrides.program || detectProgram(text)
+  let program = overrides.program || detectProgram(text)
+
+  // Student already known → reuse their program instead of asking
+  if (!program && student.studentNumber) {
+    const { data } = await supabase.from('students').select('program')
+      .eq('student_number', student.studentNumber).maybeSingle()
+    if (data?.program) program = data.program
+  }
 
   const missing = []
   if (!student.studentNumber) missing.push('studentNumber')
@@ -301,6 +394,10 @@ const PROGRAMS = [
   { code: 'sil',   label: 'SIL' },
   { code: 'i3d',   label: 'I3D' },
 ]
+
+// Pseudo-program for PDFs that only contain shared UEs. Never stored on the student.
+const COMMON = 'commun'
+const PDF_PROGRAMS = [...PROGRAMS, { code: COMMON, label: 'Tronc commun' }]
 
 // ─── Root ─────────────────────────────────────────────────────────────────────
 
@@ -407,7 +504,11 @@ function FileEntry({ entry, onRemove, onRetry }) {
   const isBulk = !!entry.bulk
 
   useEffect(() => {
-    if (!isBulk || !manualProg) { setMatierePills([]); setManualMatiere(''); return }
+    if (entry.suggestedMatiere && !manualMatiere) setManualMatiere(entry.suggestedMatiere.code)
+  }, [entry.suggestedMatiere]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!isBulk || !manualProg) { setMatierePills([]); return }
     async function load() {
       const { data: pb } = await supabase.from('program_blocs').select('bloc_code').eq('program', manualProg)
       const blocCodes = (pb || []).map(r => r.bloc_code)
@@ -453,14 +554,14 @@ function FileEntry({ entry, onRemove, onRetry }) {
           <div className="file-entry-info">
             <span className="file-name">{entry.file.name}</span>
             {isBulk && entry.matiereCode && (
-              <span className="file-meta">{entry.matiereCode} · {entry.bulk.qcmBlocks.length} QCM</span>
+              <span className="file-meta">{entry.matiereCode} · {entry.bulk.qcmBlocks.map(b => b.fieldName).join(', ')}</span>
             )}
             {!isBulk && entry.student?.studentNumber && (
               <span className="file-meta">
                 {entry.student.studentNumber}
                 {entry.student.lastName  ? ` · ${entry.student.lastName}`  : ''}
                 {entry.student.firstName ? ` ${entry.student.firstName}` : ''}
-                {entry.program           ? ` · ${entry.program.toUpperCase()}` : ''}
+                {entry.program           ? ` · ${PDF_PROGRAMS.find(p => p.code === entry.program)?.label ?? entry.program.toUpperCase()}` : ''}
               </span>
             )}
             <span className={`file-status-label ${entry.status}`}>{statusLabel}</span>
@@ -486,7 +587,7 @@ function FileEntry({ entry, onRemove, onRetry }) {
             <div className="needs-input-field">
               <label className="needs-input-label">Programme</label>
               <div className="program-pills">
-                {PROGRAMS.map(p => (
+                {(isBulk ? PROGRAMS : PDF_PROGRAMS).map(p => (
                   <button key={p.code}
                     className={`pill ${manualProg === p.code ? 'active' : ''}`}
                     onClick={() => setManualProg(p.code)}>
@@ -503,7 +604,18 @@ function FileEntry({ entry, onRemove, onRetry }) {
               <label className="needs-input-label">UE / Matière</label>
               {isBulk ? (
                 !manualProg ? (
-                  <span className="needs-input-hint">Sélectionnez un programme d'abord</span>
+                  entry.suggestedMatiere ? (
+                    <div className="program-pills">
+                      <button className={`pill ${manualMatiere === entry.suggestedMatiere.code ? 'active' : ''}`}
+                        onClick={() => setManualMatiere(entry.suggestedMatiere.code)}>
+                        <span style={{ fontWeight: 600 }}>{entry.suggestedMatiere.code}</span>
+                        <span style={{ fontWeight: 400, opacity: 0.7, marginLeft: 6 }}>{entry.suggestedMatiere.name}</span>
+                      </button>
+                      <span className="needs-input-hint">Détectée · choisissez un programme pour une autre matière</span>
+                    </div>
+                  ) : (
+                    <span className="needs-input-hint">Sélectionnez un programme d'abord</span>
+                  )
                 ) : matierePills.length === 0 ? (
                   <span className="needs-input-hint">Chargement…</span>
                 ) : (
@@ -565,7 +677,7 @@ function FileEntry({ entry, onRemove, onRetry }) {
           {isBulk ? (
             !showPreview ? (
               <button className="btn-primary" style={{ marginTop: 4 }}
-                disabled={!manualMatiere.trim() || !manualProg}
+                disabled={!manualMatiere.trim()}
                 onClick={() => setShowPreview(true)}>
                 Voir les notes →
               </button>
@@ -757,7 +869,8 @@ function ManualEntry() {
       await saveGrades(
         { studentNumber, firstName: firstName || null, lastName: lastName || null },
         program,
-        grades
+        grades,
+        { replaceAll: true }
       )
       setSaveState('ok')
     } catch (err) {

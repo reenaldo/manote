@@ -44,7 +44,7 @@ async function inferProgram(studentNumber) {
   return null // all matières are shared → can't infer, show picker
 }
 
-async function fetchData(student) {
+export async function fetchData(student) {
   if (!student.program) {
     const inferred = await inferProgram(student.student_number)
     if (!inferred) return { blocs: null, noProgram: true }

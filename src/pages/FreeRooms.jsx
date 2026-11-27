@@ -83,23 +83,28 @@ function fmtDuration(minutes) {
   return m === 0 ? `${h}h` : `${h}h${String(m).padStart(2, '0')}`
 }
 
-function computeRooms(events, now, bypassClosing = false) {
+function computeRooms(events, now, bypassClosing = false, dayOffset = 0) {
   const parisNow = toParisTime(now)
 
-  // Today boundaries in Paris time
-  const todayStart = new Date(parisNow)
-  todayStart.setHours(0, 0, 0, 0)
-  const todayEnd = new Date(todayStart)
-  todayEnd.setDate(todayEnd.getDate() + 1)
+  // Shift reference time by dayOffset days (stays in Paris-local frame)
+  const refTime = new Date(parisNow)
+  refTime.setDate(refTime.getDate() + dayOffset)
 
-  // University closing time today
+  // Day boundaries
+  const todayStart = new Date(refTime); todayStart.setHours(0, 0, 0, 0)
+  const todayEnd   = new Date(todayStart); todayEnd.setDate(todayEnd.getDate() + 1)
+
+  // Closing time
   const closingTime = new Date(todayStart)
   closingTime.setHours(CLOSING.hour, CLOSING.minute, 0, 0)
 
-  // After closing — nothing to show (unless user chose to check anyway)
-  if (!bypassClosing && parisNow >= closingTime) return []
+  // Closing check only applies to today
+  if (!bypassClosing && dayOffset === 0 && refTime >= closingTime) return []
 
-  // Group today's events by room
+  // Non-today days bypass closing automatically
+  const effectiveBypass = bypassClosing || dayOffset !== 0
+
+  // Group this day's events by room
   const byRoom = {}
   for (const ev of events) {
     const start = toParisTime(ev.start)
@@ -109,50 +114,40 @@ function computeRooms(events, now, bypassClosing = false) {
     byRoom[ev.location].push({ ...ev, start, end })
   }
 
-  // Sort each room's events
   for (const room of Object.keys(byRoom)) {
     byRoom[room].sort((a, b) => a.start - b.start)
   }
 
   const results = []
   for (const [room, roomEvents] of Object.entries(byRoom)) {
-    const current = roomEvents.find(e => e.start <= parisNow && e.end > parisNow)
+    const current = roomEvents.find(e => e.start <= refTime && e.end > refTime)
 
     if (current) {
-      // Merge back-to-back events
       let busyUntil = current.end
       let changed = true
       while (changed) {
         changed = false
         for (const e of roomEvents) {
-          if (e.start <= busyUntil && e.end > busyUntil) {
-            busyUntil = e.end
-            changed = true
-          }
+          if (e.start <= busyUntil && e.end > busyUntil) { busyUntil = e.end; changed = true }
         }
       }
       const nextFree = roomEvents.find(e => e.start >= busyUntil)
       results.push({
-        room,
-        free: false,
-        busyUntil,
+        room, free: false, busyUntil,
         busyUntilStr: fmtTime(busyUntil),
         currentEvent: current.summary,
         nextFreeUntil: nextFree ? fmtTime(nextFree.start) : null,
-        minutesBusy: minutesUntil(busyUntil, parisNow),
+        minutesBusy: minutesUntil(busyUntil, refTime),
       })
     } else {
-      const next = roomEvents.find(e => e.start > parisNow)
-      // Cap free-until at closing time (unless bypassed)
+      const next = roomEvents.find(e => e.start > refTime)
       const rawFreeUntil = next ? next.start : null
-      const freeUntil = bypassClosing
+      const freeUntil = effectiveBypass
         ? rawFreeUntil
         : (rawFreeUntil ? (rawFreeUntil < closingTime ? rawFreeUntil : closingTime) : closingTime)
-      const mins = freeUntil ? minutesUntil(freeUntil, parisNow) : null
+      const mins = freeUntil ? minutesUntil(freeUntil, refTime) : null
       results.push({
-        room,
-        free: true,
-        freeUntil,
+        room, free: true, freeUntil,
         freeUntilStr: freeUntil ? fmtTime(freeUntil) : null,
         nextEvent: next?.summary || null,
         minutesFree: mins,
@@ -160,15 +155,30 @@ function computeRooms(events, now, bypassClosing = false) {
     }
   }
 
-  // Sort: free rooms first (longest availability first), then busy (soonest free first)
   results.sort((a, b) => {
     if (a.free && !b.free) return -1
     if (!a.free && b.free) return 1
-    if (a.free && b.free) return b.minutesFree - a.minutesFree
-    return a.minutesBusy - b.minutesBusy
+    if (a.free && b.free) return (b.minutesFree ?? -1) - (a.minutesFree ?? -1)
+    return (a.minutesBusy ?? 999) - (b.minutesBusy ?? 999)
   })
 
   return results
+}
+
+// ─── Timeline builder (for room detail) ──────────────────────────────────────
+
+function buildTimeline(roomEvents) {
+  if (!roomEvents.length) return []
+  const slots = []
+  let cursor = roomEvents[0].start
+  for (const ev of roomEvents) {
+    if (ev.start > cursor) {
+      slots.push({ free: true, start: new Date(cursor), end: new Date(ev.start) })
+    }
+    slots.push({ free: false, start: ev.start, end: ev.end, summary: ev.summary })
+    if (ev.end > cursor) cursor = ev.end
+  }
+  return slots
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────
@@ -181,6 +191,13 @@ export default function FreeRooms() {
   const [lastFetch,      setLastFetch]      = useState(null)
   const [now,            setNow]            = useState(new Date())
   const [bypassClosing,  setBypassClosing]  = useState(false)
+  const [dayOffset,      setDayOffset]      = useState(0)
+  const [selectedRoom,   setSelectedRoom]   = useState(null)
+
+  const changeDay = (offset) => {
+    setDayOffset(offset)
+    setBypassClosing(false)
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -193,7 +210,7 @@ export default function FreeRooms() {
       const parsed = parseIcal(text)
       const current = new Date()
       setEvents(parsed)
-      setRooms(computeRooms(parsed, current, bypassClosing))
+      setRooms(computeRooms(parsed, current, bypassClosing, dayOffset))
       setNow(current)
       setLastFetch(current)
     } catch (err) {
@@ -201,7 +218,7 @@ export default function FreeRooms() {
     } finally {
       setLoading(false)
     }
-  }, [bypassClosing])
+  }, [bypassClosing, dayOffset])
 
   useEffect(() => {
     load()
@@ -217,15 +234,47 @@ export default function FreeRooms() {
 
   // Recompute when now or bypassClosing changes
   useEffect(() => {
-    if (events.length > 0) setRooms(computeRooms(events, now, bypassClosing))
-  }, [now, bypassClosing, events])
+    if (events.length > 0) setRooms(computeRooms(events, now, bypassClosing, dayOffset))
+  }, [now, bypassClosing, dayOffset, events])
 
   const freeRooms = rooms?.filter(r => r.free) ?? []
   const busyRooms = rooms?.filter(r => !r.free) ?? []
 
+  // Escape key closes modal
+  useEffect(() => {
+    if (!selectedRoom) return
+    const handler = (e) => { if (e.key === 'Escape') setSelectedRoom(null) }
+    document.addEventListener('keydown', handler)
+    return () => document.removeEventListener('keydown', handler)
+  }, [selectedRoom])
+
+  // Build timeline for selected room
+  const selectedTimeline = selectedRoom ? (() => {
+    const parisNow = toParisTime(now)
+    const refTime  = new Date(parisNow); refTime.setDate(refTime.getDate() + dayOffset)
+    const todayStart = new Date(refTime); todayStart.setHours(0, 0, 0, 0)
+    const todayEnd   = new Date(todayStart); todayEnd.setDate(todayEnd.getDate() + 1)
+    const roomEvents = events
+      .filter(ev => ev.location === selectedRoom)
+      .map(ev => ({ ...ev, start: toParisTime(ev.start), end: toParisTime(ev.end) }))
+      .filter(ev => ev.start < todayEnd && ev.end > todayStart)
+      .sort((a, b) => a.start - b.start)
+    return buildTimeline(roomEvents)
+  })() : []
+
   const clockStr = toParisTime(now).toLocaleTimeString('fr-FR', {
     hour: '2-digit', minute: '2-digit',
   })
+
+  const refDay = (() => {
+    const d = new Date(toParisTime(now))
+    d.setDate(d.getDate() + dayOffset)
+    return d
+  })()
+
+  const dateLabel = dayOffset === 0
+    ? "Aujourd'hui"
+    : refDay.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })
 
   return (
     <div className="free-rooms">
@@ -245,6 +294,24 @@ export default function FreeRooms() {
             </svg>
           </button>
         </div>
+      </div>
+
+      {/* Date navigation */}
+      <div className="fr-date-nav">
+        <button className="fr-date-arrow" onClick={() => changeDay(dayOffset - 1)} disabled={dayOffset <= -1}>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <polyline points="8 2 4 6 8 10"/>
+          </svg>
+        </button>
+        <span className="fr-date-label">{dateLabel}</span>
+        <button className="fr-date-arrow" onClick={() => changeDay(dayOffset + 1)} disabled={dayOffset >= 6}>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <polyline points="4 2 8 6 4 10"/>
+          </svg>
+        </button>
+        {dayOffset !== 0 && (
+          <button className="fr-date-today" onClick={() => changeDay(0)}>Auj.</button>
+        )}
       </div>
 
       {error && <p className="fr-error">{error}</p>}
@@ -275,7 +342,7 @@ export default function FreeRooms() {
         </div>
       )}
 
-      {bypassClosing && rooms && rooms.length > 0 && (
+      {bypassClosing && dayOffset === 0 && rooms && rooms.length > 0 && (
         <div className="fr-bypass-banner">
           Horaires indicatifs — l'université est normalement fermée après {CLOSING.hour}h{String(CLOSING.minute).padStart(2,'0')}.
         </div>
@@ -309,7 +376,7 @@ export default function FreeRooms() {
               {freeRooms.length === 0
                 ? <p className="fr-empty">Aucune salle libre.</p>
                 : freeRooms.map((r, i) => (
-                  <div key={r.room} className="fr-card free" style={{ animationDelay: `${i * 40}ms` }}>
+                  <div key={r.room} className="fr-card free" style={{ animationDelay: `${i * 40}ms` }} onClick={() => setSelectedRoom(r.room)}>
                     <div className="fr-card-row">
                       <span className="fr-card-name">{r.room}</span>
                       {r.minutesFree !== null
@@ -336,7 +403,7 @@ export default function FreeRooms() {
               {busyRooms.length === 0
                 ? <p className="fr-empty">Toutes les salles sont libres !</p>
                 : busyRooms.map((r, i) => (
-                  <div key={r.room} className="fr-card busy" style={{ animationDelay: `${i * 40}ms` }}>
+                  <div key={r.room} className="fr-card busy" style={{ animationDelay: `${i * 40}ms` }} onClick={() => setSelectedRoom(r.room)}>
                     <div className="fr-card-row">
                       <span className="fr-card-name">{r.room}</span>
                       <span className="fr-badge busy">{fmtDuration(r.minutesBusy)}</span>
@@ -352,6 +419,45 @@ export default function FreeRooms() {
 
           </div>
         </>
+      )}
+
+      {/* Room detail modal */}
+      {selectedRoom && (
+        <div className="fr-modal-backdrop" onClick={() => setSelectedRoom(null)}>
+          <div className="fr-modal" onClick={e => e.stopPropagation()}>
+            <div className="fr-modal-header">
+              <div>
+                <p className="fr-modal-label">Planning du jour</p>
+                <span className="fr-modal-room">{selectedRoom}</span>
+              </div>
+              <button className="fr-modal-close" onClick={() => setSelectedRoom(null)}>
+                <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <line x1="1" y1="1" x2="9" y2="9"/><line x1="9" y1="1" x2="1" y2="9"/>
+                </svg>
+              </button>
+            </div>
+            <div className="fr-modal-body">
+              {selectedTimeline.length === 0
+                ? <p className="fr-modal-empty">Aucun cours prévu aujourd'hui.</p>
+                : selectedTimeline.map((slot, i) => {
+                    const refNow = new Date(toParisTime(now)); refNow.setDate(refNow.getDate() + dayOffset)
+                    const isCurrent = dayOffset === 0 && refNow >= slot.start && refNow < slot.end
+                    return (
+                      <div key={i} className={`fr-slot ${slot.free ? 'free' : 'busy'}${isCurrent ? ' current' : ''}`}>
+                        <span className="fr-slot-time">
+                          {fmtTime(slot.start)} – {fmtTime(slot.end)}
+                        </span>
+                        <span className="fr-slot-label">
+                          {slot.free ? 'Libre' : slot.summary}
+                        </span>
+                        {isCurrent && <span className="fr-slot-now">maintenant</span>}
+                      </div>
+                    )
+                  })
+              }
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

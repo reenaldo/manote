@@ -1,6 +1,8 @@
 export const handler = async (event) => {
   const resources = event.queryStringParameters?.resources || '19976'
-  const url = `https://adecons.unistra.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${resources}&projectId=7&calType=ical&nbWeeks=2`
+  // Free rooms only need 2 weeks; deadlines ask for more to see upcoming exams
+  const weeks = Math.min(Math.max(parseInt(event.queryStringParameters?.weeks, 10) || 2, 1), 20)
+  const url = `https://adecons.unistra.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?resources=${resources}&projectId=7&calType=ical&nbWeeks=${weeks}`
 
   try {
     const res = await fetch(url)

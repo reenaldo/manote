@@ -129,6 +129,8 @@
 
 .nav-admin:hover { color: var(--text); border-color: var(--border-md); }
 
+.nav-admin-icon { display: none; }
+
 .nav-back {
   background: none;
   border: none;
@@ -156,6 +158,31 @@
   .main { padding: 28px 16px 64px; }
   .nav-tabs { gap: 1px; }
   .nav-tab { padding: 5px 10px; font-size: 11px; }
+  .nav-tab-long { display: none; }
+  .nav-logo { font-size: 18px; }
+}
+
+@media (max-width: 420px) {
+  .nav-admin { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; }
+  .nav-admin-text { display: none; }
+  .nav-admin-icon { display: block; }
+}
+
+/* iPhone notch / home indicator (home-screen app uses viewport-fit=cover) */
+@supports (padding: env(safe-area-inset-left)) {
+  .nav {
+    padding-left: max(32px, env(safe-area-inset-left));
+    padding-right: max(32px, env(safe-area-inset-right));
+  }
+  .main { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
+
+  @media (max-width: 600px) {
+    .nav {
+      padding-left: max(16px, env(safe-area-inset-left));
+      padding-right: max(16px, env(safe-area-inset-right));
+    }
+    .main { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+  }
 }
 
 /* ── Admin login ─────────────────────────────────────────────── */
